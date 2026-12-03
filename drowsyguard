@@ -1,0 +1,1133 @@
+
+#!/usr/bin/env python3
+"""
+DrowsinessGuard - driver drowsiness monitor built for night driving
+====================================================================
+
+RUN
+    python drowsiness_guard.py                  # live camera 0, with video preview
+    python drowsiness_guard.py --display minimal   # night mode: black screen, small HUD
+    python drowsiness_guard.py --camera drive.mp4  # replay a recorded drive to validate
+    python drowsiness_guard.py --selftest          # run the false-alarm test suite (no camera)
+
+KEYS:  q quit | c recalibrate | d cycle display mode | m mute
+
+HOW IT WORKS (why this is more than "EAR < threshold")
+------------------------------------------------------
+1. NIGHT VISION      grayscale -> adaptive gamma (driven by measured face brightness)
+                     -> light denoise -> CLAHE local contrast -> MediaPipe FaceMesh.
+2. QUALITY GATES     every frame is checked (face size, brightness, contrast, glare,
+                     sunglasses, head angle, frame-rate). A frame that fails is
+                     "unknown" - it is NEVER counted as "eyes closed".
+3. PERSONAL BASELINE a 10 s calibration learns YOUR open-eye EAR; all thresholds are
+                     relative to it, so eye shape/camera angle don't matter.
+4. POSE-AWARE EAR    EAR is corrected for head pitch/yaw foreshortening; looking down
+                     at the dashboard does not look like closing your eyes.
+5. FUSION            microsleep timer, PERCLOS (60 s), slow-blink count, mean blink
+                     duration, yawn count, head-nod corroboration. Rules need
+                     duration + sensor coverage, with hysteresis and hold times.
+6. ALERTS            ADVISORY (soft chime) -> WARNING (two-tone) -> ALARM (loud, loops
+                     until your eyes have been open again) + on-screen banner/flash.
+
+HARDWARE NOTE (important for night driving)
+-------------------------------------------
+Software can only enhance the light that reaches the sensor. For reliable night use
+you want an NIR camera: a USB camera with NO IR-cut filter plus an 850 nm (or 940 nm)
+IR illuminator pointed at the driver's face. It is invisible, doesn't dazzle, and the
+image looks the same day and night. Sunglasses block IR; clear glasses are fine.
+Mount the camera at/below eye level, 50-80 cm from the face.
+
+This is a driver-assistance aid, not a certified safety device. If it warns you: stop.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import csv
+import datetime
+import math
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+OK, ADVISORY, WARNING, ALARM = 0, 1, 2, 3
+LEVEL_NAMES = ("ALERT", "FATIGUE SIGNS", "DROWSY", "WAKE UP")
+
+
+# ============================================================================
+# Configuration  (all eye thresholds are RATIOS of the driver's own open-eye EAR)
+# ============================================================================
+@dataclass
+class Config:
+    # calibration
+    calib_seconds: float = 10.0        # seconds of *valid* frames to collect
+    calib_min_frames: int = 100
+    min_baseline_ear: float = 0.15     # below this the eyes can't be measured reliably
+    # eye state
+    closed_enter: float = 0.50         # openness below this -> eyes closed
+    closed_exit: float = 0.65          # openness above this -> eyes open (hysteresis)
+    perclos_ratio: float = 0.40        # a frame counts toward PERCLOS below this
+    down_gaze_deg: float = 20.0        # when looking down this far...
+    down_gaze_factor: float = 0.80     # ...require a deeper closure (lids droop on down-gaze)
+    min_blink_s: float = 0.05
+    # alarm rules
+    microsleep_s: float = 1.5          # continuous closure -> ALARM
+    microsleep_head_s: float = 1.0     # ...if the head is also dropping
+    microsleep_yawn_s: float = 3.0     # ...if mouth is wide open (yawn/sneeze squeeze)
+    nod_pitch_deg: float = 18.0
+    closure_min_coverage: float = 0.70  # share of a closure that must be actually observed
+    gap_bridge_s: float = 0.40          # tracking dropout tolerated inside a closure
+    # 60 s window rules
+    window_s: float = 60.0
+    min_window_valid_s: float = 40.0
+    perclos_advisory: float = 0.10
+    perclos_warn: float = 0.18
+    perclos_alarm: float = 0.30
+    slow_blink_s: float = 0.50
+    slow_blinks_warn: int = 4
+    mean_blink_advisory_s: float = 0.40
+    min_blinks_for_mean: int = 6
+    # yawns
+    yawn_mar: float = 0.50             # mouth-aspect-ratio rise over baseline
+    yawn_min_s: float = 1.8            # sustained -> talking/singing never qualifies
+    yawn_max_s: float = 8.0
+    yawn_window_s: float = 600.0
+    yawns_advisory: int = 2
+    # head-pose gates (eye metrics are "unknown" outside these)
+    max_yaw_deg: float = 40.0
+    max_pitch_up_deg: float = 25.0
+    max_pitch_down_deg: float = 40.0
+    # sensor health
+    degraded_after_s: float = 2.0      # "monitoring paused" after this long unseen
+    degraded_beep_s: float = 8.0       # one soft system tone after this long
+    # vision quality gates
+    target_brightness: float = 115.0
+    min_eye_px: float = 16.0
+    min_face_mean: float = 22.0
+    max_face_mean: float = 245.0
+    min_face_std: float = 10.0
+    min_fps: float = 6.0
+    occl_ratio: float = 0.30           # eye-region/cheek brightness below this = sunglasses
+    glare_frac: float = 0.45           # share of saturated pixels in eye region = glare
+
+
+# ============================================================================
+# Data passed between vision and engine
+# ============================================================================
+@dataclass
+class Obs:
+    t: float
+    valid: bool = False
+    reason: str = ""
+    ear_l: float = 0.0
+    ear_r: float = 0.0
+    mar: float = 0.0
+    pitch: float = 0.0      # degrees, + = head tilted down
+    yaw: float = 0.0
+
+
+@dataclass
+class Status:
+    phase: str = "CALIBRATING"        # CALIBRATING | MONITORING | DEGRADED
+    level: int = OK
+    reasons: List[str] = field(default_factory=list)
+    message: str = ""
+    norm: float = 1.0                 # eye openness relative to own baseline
+    closed: bool = False
+    closure_s: float = 0.0
+    perclos: Optional[float] = None
+    blink_rate: float = 0.0
+    mean_blink: Optional[float] = None
+    slow_blinks: int = 0
+    yawns: int = 0
+    pitch_d: float = 0.0
+    calib_progress: float = 0.0
+    degraded_s: float = 0.0
+    event: Optional[str] = None       # set once when the level rises
+
+
+# ============================================================================
+# Decision engine (pure logic - no camera needed, fully unit-testable)
+# ============================================================================
+class DrowsinessEngine:
+    HOLD = {OK: 0.0, ADVISORY: 5.0, WARNING: 6.0, ALARM: 2.5}
+
+    def __init__(self, cfg: Optional[Config] = None):
+        self.cfg = cfg or Config()
+        self.reset()
+
+    def reset(self):
+        self.phase = "CALIBRATING"
+        self.base = None
+        self.cal_msg = "Look at the road, relax, blink normally"
+        self._cal: list = []
+        self._cal_time = 0.0
+        self._last_t: Optional[float] = None
+        self._nhist = collections.deque(maxlen=3)
+        self.closed = False
+        self._closure_start: Optional[float] = None
+        self._closure_obs = 0.0
+        self._last_eye_t: Optional[float] = None
+        self._blinks = collections.deque()          # (t_end, duration)
+        self._win = collections.deque()             # (t, dt, closed)
+        self._win_valid = 0.0
+        self._win_closed = 0.0
+        self._yawns = collections.deque()
+        self._mouth_start: Optional[float] = None
+        self._mouth_last: Optional[float] = None
+        self._unseen_since: Optional[float] = None
+        self._unseen_reason = ""
+        self._level = OK
+        self._reasons: List[str] = []
+        self._hold_until = 0.0
+        self._norm = 1.0
+
+    # ---------------------------------------------------------------- public
+    def update(self, o: Obs) -> Status:
+        dt = 0.0 if self._last_t is None else min(max(o.t - self._last_t, 0.0), 0.25)
+        self._last_t = o.t
+        if self.phase == "CALIBRATING":
+            return self._calibrating(o, dt)
+        return self._monitoring(o, dt)
+
+    # ----------------------------------------------------------- calibration
+    def _calibrating(self, o: Obs, dt: float) -> Status:
+        c = self.cfg
+        if o.valid:
+            self._cal.append((o.ear_l, o.ear_r, o.mar, o.pitch, o.yaw))
+            self._cal_time += dt
+            if self._cal_time >= c.calib_seconds and len(self._cal) >= c.calib_min_frames:
+                self._finish_calibration()
+        msg = self.cal_msg if o.valid else f"Waiting for a clear view of your face ({o.reason})"
+        return Status(phase=self.phase, calib_progress=min(1.0, self._cal_time / c.calib_seconds),
+                      message=msg if self.phase == "CALIBRATING" else "")
+
+    def _finish_calibration(self):
+        c = self.cfg
+        a = np.array(self._cal, dtype=float)
+
+        def open_level(x):
+            return float(np.median(x[x >= np.percentile(x, 20)]))   # ignore blinks/saccades
+
+        bl, br = open_level(a[:, 0]), open_level(a[:, 1])
+        fail = None
+        if min(bl, br) < c.min_baseline_ear:
+            fail = "Eyes measure too narrow - raise the camera to eye level / add IR light"
+        elif abs(bl - br) / max(bl, br) > 0.35:
+            fail = "Eyes measure very differently - check camera angle and glasses glare"
+        elif np.mean(np.maximum(a[:, 0] / bl, a[:, 1] / br) < 0.70) > 0.25:
+            fail = "Too many closed-eye frames - keep eyes open and look at the road"
+        if fail:
+            self._cal, self._cal_time, self.cal_msg = [], 0.0, "Retrying: " + fail
+            return
+        self.base = dict(el=bl, er=br, mar=float(np.median(a[:, 2])),
+                         pitch=float(np.median(a[:, 3])), yaw=float(np.median(a[:, 4])))
+        self.phase = "MONITORING"
+        self._cal = []
+
+    # ------------------------------------------------------------ monitoring
+    def _monitoring(self, o: Obs, dt: float) -> Status:
+        c, b, t = self.cfg, self.base, o.t
+
+        # ---- gate: can we trust the eyes in this frame?
+        eyes_ok, pitch_d, yaw_d = False, 0.0, 0.0
+        if o.valid:
+            pitch_d, yaw_d = o.pitch - b["pitch"], o.yaw - b["yaw"]
+            eyes_ok = (abs(yaw_d) <= c.max_yaw_deg
+                       and -c.max_pitch_up_deg <= pitch_d <= c.max_pitch_down_deg)
+        if eyes_ok:
+            self._unseen_since = None
+        else:
+            if self._unseen_since is None:
+                self._unseen_since = t
+            self._unseen_reason = o.reason if not o.valid else "head turned away"
+            self._nhist.clear()
+
+        # ---- eye openness (pose-corrected, relative to own baseline)
+        if eyes_ok:
+            k = (math.cos(math.radians(min(abs(yaw_d), 60.0)))
+                 / math.cos(math.radians(min(abs(pitch_d), 60.0))))
+            nl, nr = o.ear_l * k / b["el"], o.ear_r * k / b["er"]
+            self._nhist.append(max(nl, nr))          # closed only if BOTH eyes are closed
+            self._norm = float(np.median(self._nhist))   # 3-frame median kills 1-frame glitches
+        n = self._norm
+
+        # ---- closure state machine with hysteresis
+        if eyes_ok:
+            self._last_eye_t = t
+            enter = c.closed_enter * (c.down_gaze_factor if pitch_d >= c.down_gaze_deg else 1.0)
+            if not self.closed:
+                if n < enter:
+                    self.closed, self._closure_start, self._closure_obs = True, t, 0.0
+            elif n > c.closed_exit:
+                dur = t - self._closure_start
+                self.closed, self._closure_start = False, None
+                if dur >= c.min_blink_s:
+                    self._blinks.append((t, dur))
+            if self.closed:
+                self._closure_obs += dt
+            cl = n < c.perclos_ratio
+            self._win.append((t, dt, cl))
+            self._win_valid += dt
+            self._win_closed += dt if cl else 0.0
+        elif self.closed and self._last_eye_t is not None and t - self._last_eye_t > c.gap_bridge_s:
+            self.closed, self._closure_start = False, None   # lost track mid-closure: abandon
+
+        cut = t - c.window_s
+        while self._win and self._win[0][0] < cut:
+            _, d, cl = self._win.popleft()
+            self._win_valid = max(0.0, self._win_valid - d)
+            self._win_closed = max(0.0, self._win_closed - (d if cl else 0.0))
+        while self._blinks and self._blinks[0][0] < cut:
+            self._blinks.popleft()
+
+        # ---- yawn detector (sustained wide-open mouth; talking never qualifies)
+        mouth_open = o.valid and abs(yaw_d) <= 45 and (o.mar - b["mar"]) >= c.yawn_mar
+        if mouth_open:
+            if self._mouth_start is None:
+                self._mouth_start = t
+            self._mouth_last = t
+        elif self._mouth_start is not None and t - self._mouth_last > 0.3:
+            if c.yawn_min_s <= self._mouth_last - self._mouth_start <= c.yawn_max_s:
+                self._yawns.append(self._mouth_last)
+            self._mouth_start = None
+        while self._yawns and self._yawns[0] < t - c.yawn_window_s:
+            self._yawns.popleft()
+        yawning = (self._mouth_start is not None and t - self._mouth_last <= 0.3
+                   and t - self._mouth_start >= 0.5)
+
+        # ---- window metrics
+        perclos = (self._win_closed / self._win_valid
+                   if self._win_valid >= c.min_window_valid_s else None)
+        nb = len(self._blinks)
+        slow = sum(1 for _, d in self._blinks if d >= c.slow_blink_s)
+        mean_blink = (sum(d for _, d in self._blinks) / nb) if nb >= c.min_blinks_for_mean else None
+        blink_rate = nb * 60.0 / max(self._win_valid, 20.0)
+
+        # ---- rules
+        closure_s = (t - self._closure_start) if (self.closed and self._closure_start is not None) else 0.0
+        coverage = self._closure_obs / closure_s if closure_s > 0.2 else 1.0
+        confirmed = self.closed and coverage >= c.closure_min_coverage
+        need = c.microsleep_s
+        if pitch_d >= c.nod_pitch_deg:
+            need = c.microsleep_head_s
+        if yawning:
+            need = max(need, c.microsleep_yawn_s)
+
+        hits: List[Tuple[int, str]] = []
+        if confirmed and closure_s >= need:
+            hits.append((ALARM, f"Eyes closed {closure_s:.1f}s"))
+        if perclos is not None:
+            if perclos >= c.perclos_alarm:
+                hits.append((ALARM, f"PERCLOS {perclos*100:.0f}%"))
+            elif perclos >= c.perclos_warn:
+                hits.append((WARNING, f"PERCLOS {perclos*100:.0f}%"))
+            elif perclos >= c.perclos_advisory:
+                hits.append((ADVISORY, f"PERCLOS {perclos*100:.0f}%"))
+        if slow >= c.slow_blinks_warn:
+            hits.append((WARNING, f"{slow} slow blinks/min"))
+        if mean_blink is not None and mean_blink >= c.mean_blink_advisory_s:
+            hits.append((ADVISORY, f"Long blinks ({mean_blink:.2f}s avg)"))
+        if len(self._yawns) >= c.yawns_advisory:
+            hits.append((ADVISORY, f"{len(self._yawns)} yawns"))
+
+        cand = max((lv for lv, _ in hits), default=OK)
+        reasons = [m for lv, m in hits if lv == cand]
+
+        # ---- hold / hysteresis on the output level
+        event = None
+        if cand >= self._level:
+            if cand > self._level and cand > OK:
+                event = f"{LEVEL_NAMES[cand]}: " + "; ".join(reasons)
+            self._level, self._reasons = cand, reasons
+            self._hold_until = t + self.HOLD[cand]
+        elif t >= self._hold_until:
+            self._level, self._reasons = cand, reasons
+            self._hold_until = t + self.HOLD[cand]
+
+        degraded_s = (t - self._unseen_since) if self._unseen_since is not None else 0.0
+        degraded = degraded_s >= c.degraded_after_s
+        return Status(
+            phase="DEGRADED" if degraded else "MONITORING", level=self._level,
+            reasons=self._reasons, message=self._unseen_reason if degraded else "",
+            norm=n, closed=self.closed, closure_s=closure_s, perclos=perclos,
+            blink_rate=blink_rate, mean_blink=mean_blink, slow_blinks=slow,
+            yawns=len(self._yawns), pitch_d=pitch_d, degraded_s=degraded_s, event=event)
+
+
+# ============================================================================
+# Vision front-end: night enhancement + landmarks + quality gates
+# ============================================================================
+R_EYE = ((33, 133), ((160, 144), (159, 145), (158, 153)))      # corners, vertical pairs
+L_EYE = ((362, 263), ((385, 380), (386, 374), (387, 373)))
+R_CONTOUR = [33, 246, 161, 160, 159, 158, 157, 173, 133, 155, 154, 153, 145, 144, 163, 7]
+L_CONTOUR = [362, 398, 384, 385, 386, 387, 388, 466, 263, 249, 390, 373, 374, 380, 381, 382]
+MOUTH_PAIRS = ((82, 87), (13, 14), (312, 317))
+MOUTH_CORNERS = (78, 308)
+POSE_IDS = [1, 152, 33, 263, 61, 291]
+CHEEKS = (205, 425)
+# generic head model in mm; camera frame: x right, y DOWN, z away from camera
+POSE_MODEL = np.array([(0, 0, 0), (0, 63.6, 12.5), (-43.3, -32.7, 26.0), (43.3, -32.7, 26.0),
+                       (-28.9, 28.9, 24.1), (28.9, 28.9, 24.1)], dtype=np.float64)
+
+
+def _d(p, a, b):
+    return float(np.linalg.norm(p[a] - p[b]))
+
+
+def eye_ear(p, eye) -> float:
+    (c0, c1), pairs = eye
+    return sum(_d(p, a, b) for a, b in pairs) / (len(pairs) * max(_d(p, c0, c1), 1e-6))
+
+
+def mouth_mar(p) -> float:
+    return (sum(_d(p, a, b) for a, b in MOUTH_PAIRS) / len(MOUTH_PAIRS)
+            / max(_d(p, *MOUTH_CORNERS), 1e-6))
+
+
+def head_pose(cv2, img_pts, w, h, guess=None):
+    """Returns (pitch_down_deg, yaw_deg, rvec, tvec) or None."""
+    K = np.array([[w, 0, w / 2.0], [0, w, h / 2.0], [0, 0, 1.0]])
+    pts = np.ascontiguousarray(img_pts, dtype=np.float64)
+    if guess is None:
+        ok, rvec, tvec = cv2.solvePnP(POSE_MODEL, pts, K, None, flags=cv2.SOLVEPNP_ITERATIVE)
+    else:
+        ok, rvec, tvec = cv2.solvePnP(POSE_MODEL, pts, K, None, guess[0].copy(), guess[1].copy(),
+                                      True, cv2.SOLVEPNP_ITERATIVE)
+    if not ok or tvec[2, 0] <= 0:
+        return None
+    R, _ = cv2.Rodrigues(rvec)
+    f = R @ np.array([0.0, 0.0, -1.0])                 # direction the face points
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, f[1]))))
+    yaw = math.degrees(math.atan2(f[0], -f[2]))
+    return pitch, yaw, rvec, tvec
+
+
+class VisionFrontEnd:
+    def __init__(self, cfg: Config):
+        import cv2
+        try:
+            import mediapipe as mp
+            self.mesh = mp.solutions.face_mesh.FaceMesh(
+                max_num_faces=1, refine_landmarks=True,
+                min_detection_confidence=0.5, min_tracking_confidence=0.5)
+        except (ImportError, AttributeError):
+            raise SystemExit('MediaPipe "solutions" API not found.\n'
+                             '  pip install "mediapipe==0.10.14" "numpy<2"')
+        self.cv2, self.cfg = cv2, cfg
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        self._luts = {}
+        self._exp_ref: Optional[float] = None
+        self._guess = None
+
+    # -- night enhancement ---------------------------------------------------
+    def _lut(self, gamma: float):
+        if gamma not in self._luts:
+            x = np.arange(256) / 255.0
+            self._luts[gamma] = np.clip(255.0 * x ** gamma, 0, 255).astype(np.uint8)
+        return self._luts[gamma]
+
+    def enhance(self, gray):
+        cv2, c = self.cv2, self.cfg
+        ref = self._exp_ref if self._exp_ref is not None else float(gray[::4, ::4].mean())
+        ref = min(max(ref, 5.0), 250.0)
+        gamma = 1.0
+        if abs(ref - c.target_brightness) > 6:
+            gamma = math.log(c.target_brightness / 255.0) / math.log(ref / 255.0)
+            gamma = round(float(np.clip(gamma, 0.35, 1.8)) * 20) / 20
+        out = cv2.LUT(gray, self._lut(gamma))
+        if ref < 60:                                   # dark => noisy: smooth before CLAHE
+            out = cv2.bilateralFilter(out, 5, 25, 5)
+        return self.clahe.apply(out), gamma
+
+    # -- main entry ----------------------------------------------------------
+    def process(self, frame, t: float, fps: Optional[float]):
+        cv2, c = self.cv2, self.cfg
+        h, w = frame.shape[:2]
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        enh, gamma = self.enhance(gray)
+        rgb = cv2.cvtColor(enh, cv2.COLOR_GRAY2RGB)
+        rgb.flags.writeable = False
+        res = self.mesh.process(rgb)
+        info = dict(gray_mean=float(gray[::4, ::4].mean()), gamma=gamma, pts=None)
+
+        if not res.multi_face_landmarks:
+            self._guess = None
+            return Obs(t, False, "no face found"), info
+        p = np.array([(q.x * w, q.y * h) for q in res.multi_face_landmarks[0].landmark])
+        info["pts"] = p
+
+        x0, y0 = np.maximum(p.min(0).astype(int), 0)
+        x1, y1 = np.minimum(p.max(0).astype(int), [w - 1, h - 1])
+        roi = gray[y0:y1 + 1, x0:x1 + 1]
+        if roi.size == 0:
+            return Obs(t, False, "no face found"), info
+        fm, fs = float(roi.mean()), float(roi.std())
+        self._exp_ref = fm if self._exp_ref is None else 0.8 * self._exp_ref + 0.2 * fm
+
+        # ---- quality gates: bad data becomes "unknown", never "closed"
+        if min(_d(p, 33, 133), _d(p, 362, 263)) < c.min_eye_px:
+            return Obs(t, False, "face too small / too far"), info
+        if fm < c.min_face_mean:
+            return Obs(t, False, "too dark"), info
+        if fm > c.max_face_mean:
+            return Obs(t, False, "overexposed"), info
+        if fs < c.min_face_std:
+            return Obs(t, False, "low contrast"), info
+        if fps is not None and fps < c.min_fps:
+            return Obs(t, False, f"low frame rate ({fps:.0f} fps)"), info
+
+        skin = min(self._patch(gray, p[i]) for i in CHEEKS)
+        bad = []
+        for contour in (R_CONTOUR, L_CONTOUR):
+            m, sat = self._region(gray, p, contour)
+            bad.append(m / max(skin, 1.0) < c.occl_ratio or sat > c.glare_frac)
+        if all(bad):
+            return Obs(t, False, "eyes hidden (sunglasses / glare)"), info
+        el, er = eye_ear(p, L_EYE), eye_ear(p, R_EYE)
+        if bad[0]:
+            er = el          # right-eye region (image-left) unusable: mirror the good eye
+        elif bad[1]:
+            el = er
+
+        pose = head_pose(cv2, p[POSE_IDS], w, h, self._guess)
+        if pose is None:
+            self._guess = None
+            return Obs(t, False, "head pose unavailable"), info
+        pitch, yaw, rvec, tvec = pose
+        self._guess = (rvec, tvec)
+        return Obs(t, True, "", el, er, mouth_mar(p), pitch, yaw), info
+
+    @staticmethod
+    def _patch(gray, pt, r=6):
+        x, y = int(pt[0]), int(pt[1])
+        s = gray[max(y - r, 0):y + r, max(x - r, 0):x + r]
+        return float(s.mean()) if s.size else 128.0
+
+    @staticmethod
+    def _region(gray, p, contour):
+        xs, ys = p[contour, 0], p[contour, 1]
+        s = gray[max(int(ys.min()), 0):int(ys.max()) + 1, max(int(xs.min()), 0):int(xs.max()) + 1]
+        return (float(s.mean()), float((s >= 250).mean())) if s.size else (0.0, 0.0)
+
+
+# ============================================================================
+# Alerts: audio + policy
+# ============================================================================
+def _synth(name: str, vol: float) -> np.ndarray:
+    sr = 44100
+
+    def tone(f, d):
+        t = np.arange(int(sr * d)) / sr
+        if f == 0:
+            return np.zeros_like(t)
+        w = np.sin(2 * np.pi * f * t) + 0.45 * np.sin(4 * np.pi * f * t) + 0.25 * np.sin(6 * np.pi * f * t)
+        return w * np.minimum(1.0, np.minimum(t, d - t) / 0.01) / 1.7
+
+    if name == "alarm":
+        seq = [(1000, .16), (0, .04), (1500, .16), (0, .04)] * 3
+        w = np.concatenate([tone(f, d) for f, d in seq])
+    elif name == "warning":
+        w = np.concatenate([tone(f, d) for f, d in [(660, .18), (0, .05), (880, .18), (0, .05), (660, .18)]])
+    elif name == "advisory":
+        t = np.arange(int(sr * 0.8)) / sr
+        w = np.sin(2 * np.pi * 523 * t) * np.exp(-t * 5) * 0.8
+    else:  # "system"
+        w = np.concatenate([tone(380, .15), tone(0, .1), tone(380, .15)])
+    return (np.clip(w * vol, -1, 1) * 32767 * 0.9).astype(np.int16)
+
+
+class AudioAlert:
+    """Dependency-free audio: WAV tones played by winsound / afplay / paplay / aplay / ffplay."""
+
+    def __init__(self, volume: float = 0.9, enabled: bool = True):
+        self.enabled, self.backend, self._cmd = enabled, "off", None
+        self._cv = threading.Condition()
+        self._loop: Optional[str] = None
+        self._once = collections.deque()
+        self._playing: Optional[str] = None
+        self._proc = None
+        if not enabled:
+            return
+        d = tempfile.mkdtemp(prefix="drowsiness_guard_")
+        self._files = {}
+        for name in ("alarm", "warning", "advisory", "system"):
+            path = f"{d}/{name}.wav"
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1), wf.setsampwidth(2), wf.setframerate(44100)
+                wf.writeframes(_synth(name, volume).tobytes())
+            self._files[name] = path
+        sysname = platform.system()
+        if sysname == "Windows":
+            self.backend = "winsound"
+        else:
+            cands = [["afplay"]] if sysname == "Darwin" else []
+            cands += [["paplay"], ["aplay", "-q"], ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"],
+                      ["play", "-q"]]
+            for cmd in cands:
+                if shutil.which(cmd[0]):
+                    self._cmd, self.backend = cmd, cmd[0]
+                    break
+            else:
+                self.backend = "terminal-bell"
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def _worker(self):
+        while True:
+            with self._cv:
+                while self._loop is None and not self._once:
+                    self._cv.wait()
+                name = self._loop if self._loop else self._once.popleft()
+            self._playing = name
+            try:
+                self._play(self._files[name])
+            except Exception:
+                time.sleep(0.5)
+            self._playing = None
+
+    def _play(self, path):
+        if self.backend == "winsound":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME)
+        elif self._cmd:
+            self._proc = subprocess.Popen(self._cmd + [path], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+            self._proc.wait()
+        else:
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+            time.sleep(0.6)
+
+    def loop(self, name: str):
+        if not self.enabled:
+            return
+        with self._cv:
+            self._loop = name
+            self._cv.notify()
+
+    def stop_loop(self):
+        if not self.enabled:
+            return
+        with self._cv:
+            was = self._loop
+            self._loop = None
+        if was and self._playing == was:
+            if self.backend == "winsound":
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            elif self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+
+    def once(self, name: str):
+        if not self.enabled:
+            return
+        with self._cv:
+            self._once.append(name)
+            self._cv.notify()
+
+
+class AlertPolicy:
+    """Turns engine status into sounds, with cooldowns so the driver is never nagged."""
+
+    def __init__(self, audio: AudioAlert, warn_repeat=20.0, adv_cooldown=300.0, sys_cooldown=60.0):
+        self.audio, self.warn_repeat = audio, warn_repeat
+        self.adv_cooldown, self.sys_cooldown = adv_cooldown, sys_cooldown
+        self._t_warn = self._t_adv = self._t_sys = -1e9
+
+    def handle(self, st: Status, t: float, cfg: Config):
+        if st.phase == "CALIBRATING":
+            self.audio.stop_loop()
+        elif st.phase == "DEGRADED":
+            self.audio.stop_loop()
+            if st.degraded_s >= cfg.degraded_beep_s and t - self._t_sys > self.sys_cooldown:
+                self._t_sys = t
+                self.audio.once("system")
+        elif st.level == ALARM:
+            self._t_warn = t
+            self.audio.loop("alarm")
+        else:
+            self.audio.stop_loop()
+            if st.level == WARNING and t - self._t_warn >= self.warn_repeat:
+                self._t_warn = t
+                self.audio.once("warning")
+            elif st.level == ADVISORY and t - self._t_adv >= self.adv_cooldown:
+                self._t_adv = t
+                self.audio.once("advisory")
+
+
+class EventLog:
+    def __init__(self, path: Optional[str]):
+        self.f = self.w = None
+        if path:
+            new = True
+            try:
+                new = open(path).read(1) == ""
+            except OSError:
+                pass
+            self.f = open(path, "a", newline="")
+            self.w = csv.writer(self.f)
+            if new:
+                self.w.writerow(["time", "event"])
+
+    def write(self, text: str):
+        print(f"[{datetime.datetime.now():%H:%M:%S}] {text}")
+        if self.w:
+            self.w.writerow([datetime.datetime.now().isoformat(timespec="seconds"), text])
+            self.f.flush()
+
+
+# ============================================================================
+# HUD (dark, night-friendly)
+# ============================================================================
+class HUD:
+    COL = {OK: (70, 150, 70), ADVISORY: (0, 180, 220), WARNING: (0, 120, 255), ALARM: (30, 30, 235)}
+    GREY, BLUE = (150, 150, 150), (200, 150, 60)
+
+    def __init__(self, cv2, cfg: Config, mode: str, dim: float):
+        self.cv2, self.cfg, self.mode, self.dim = cv2, cfg, mode, dim
+        self.hist = collections.deque(maxlen=300)
+
+    def banner(self, st: Status):
+        if st.phase == "CALIBRATING":
+            return self.BLUE, f"CALIBRATING {st.calib_progress*100:.0f}%  -  {st.message}"
+        if st.phase == "DEGRADED":
+            return self.GREY, f"MONITORING PAUSED - {st.message}"
+        txt = {OK: "ALERT - monitoring", ADVISORY: "FATIGUE SIGNS - consider a break",
+               WARNING: "DROWSY - find a safe place to stop", ALARM: "WAKE UP!  WAKE UP!"}[st.level]
+        if st.reasons and st.level > OK:
+            txt += "  (" + "; ".join(st.reasons) + ")"
+        return self.COL[st.level], txt
+
+    def draw(self, frame, st: Status, info: dict, t: float, fps: float, muted: bool):
+        cv2, c = self.cv2, self.cfg
+        canvas = (cv2.convertScaleAbs(frame, alpha=self.dim) if self.mode == "full"
+                  else np.zeros((360, 640, 3), np.uint8))
+        H, W = canvas.shape[:2]
+        color, text = self.banner(st)
+        cv2.rectangle(canvas, (0, 0), (W, 34), tuple(int(v * 0.45) for v in color), -1)
+        cv2.putText(canvas, text, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+        if self.mode == "full" and info.get("pts") is not None:
+            p = info["pts"]
+            ecol = (60, 60, 255) if st.closed else (80, 200, 80)
+            for contour in (R_CONTOUR, L_CONTOUR):
+                cv2.polylines(canvas, [p[contour].astype(np.int32)], True, ecol, 1, cv2.LINE_AA)
+
+        if st.phase != "CALIBRATING":
+            pc = "--" if st.perclos is None else f"{st.perclos*100:4.1f}%"
+            lines = [
+                f"openness {st.norm*100:3.0f}%  {'CLOSED %.1fs' % st.closure_s if st.closed else 'open'}",
+                f"PERCLOS {pc}   (warn {c.perclos_warn*100:.0f}%)",
+                f"blinks/min {st.blink_rate:3.0f}  slow {st.slow_blinks}  "
+                f"avg {'--' if st.mean_blink is None else '%.2fs' % st.mean_blink}",
+                f"yawns(10m) {st.yawns}   head pitch {st.pitch_d:+.0f} deg",
+                f"light {info.get('gray_mean', 0):.0f}  gamma {info.get('gamma', 1):.2f}  "
+                f"fps {fps:.0f}{'  MUTED' if muted else ''}",
+            ]
+            for i, ln in enumerate(lines):
+                cv2.putText(canvas, ln, (10, 58 + i * 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                            (190, 190, 190), 1, cv2.LINE_AA)
+            self.hist.append(st.norm)
+            x0, y0, gw, gh = 10, H - 70, 300, 56
+            cv2.rectangle(canvas, (x0, y0), (x0 + gw, y0 + gh), (50, 50, 50), 1)
+            ty = y0 + gh - int(min(c.closed_enter, 1.3) / 1.3 * gh)
+            cv2.line(canvas, (x0, ty), (x0 + gw, ty), (40, 40, 160), 1)
+            pts = [(x0 + int(i * gw / 300), y0 + gh - int(min(v, 1.3) / 1.3 * gh))
+                   for i, v in enumerate(self.hist)]
+            if len(pts) > 1:
+                cv2.polylines(canvas, [np.array(pts, np.int32)], False, (200, 200, 200), 1, cv2.LINE_AA)
+
+        if st.phase == "MONITORING" and st.level >= WARNING:
+            th = 14 if st.level == ALARM else 8
+            if st.level == WARNING or int(t * 4) % 2 == 0:
+                cv2.rectangle(canvas, (0, 0), (W - 1, H - 1), self.COL[st.level], th)
+        return canvas
+
+
+# ============================================================================
+# Main loop
+# ============================================================================
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description="DrowsinessGuard - night-capable drowsiness monitor")
+    ap.add_argument("--camera", default="0", help="camera index or a video file path")
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--display", choices=["full", "minimal", "none"], default="full")
+    ap.add_argument("--dim", type=float, default=0.65, help="preview brightness (night: lower)")
+    ap.add_argument("--mirror", action="store_true")
+    ap.add_argument("--mute", action="store_true")
+    ap.add_argument("--volume", type=float, default=0.9)
+    ap.add_argument("--calib", type=float, default=10.0, help="calibration seconds")
+    ap.add_argument("--microsleep", type=float, default=1.5, help="eyes-closed seconds for ALARM")
+    ap.add_argument("--perclos-warn", type=float, default=0.18)
+    ap.add_argument("--log", default="drowsiness_events.csv", help="event log ('' to disable)")
+    ap.add_argument("--selftest", action="store_true", help="run the false-alarm test suite")
+    return ap.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    if args.selftest:
+        return selftest()
+    try:
+        import cv2
+    except ImportError:
+        sys.exit('OpenCV missing:  pip install opencv-python "mediapipe==0.10.14" "numpy<2"')
+
+    cfg = Config(calib_seconds=args.calib, microsleep_s=args.microsleep, perclos_warn=args.perclos_warn)
+    front = VisionFrontEnd(cfg)
+    engine = DrowsinessEngine(cfg)
+    audio = AudioAlert(args.volume, enabled=not args.mute)
+    policy = AlertPolicy(audio)
+    log = EventLog(args.log or None)
+    hud = HUD(cv2, cfg, args.display if args.display != "none" else "minimal", args.dim)
+    mode = args.display
+    muted = args.mute
+
+    src = int(args.camera) if args.camera.isdigit() else args.camera
+    is_file = isinstance(src, str)
+
+    def open_cap():
+        cap = (cv2.VideoCapture(src, cv2.CAP_DSHOW)
+               if platform.system() == "Windows" and not is_file else cv2.VideoCapture(src))
+        if not is_file:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+            cap.set(cv2.CAP_PROP_FPS, 30)
+        return cap
+
+    cap = open_cap()
+    if not cap.isOpened():
+        sys.exit(f"Cannot open camera/video '{args.camera}'. Try --camera 1")
+    print(f"Audio backend: {audio.backend} | display: {mode} | keys: q quit, c recalibrate, d display, m mute")
+    log.write("started")
+
+    fps, last_t, fails, last_phase, win = 30.0, None, 0, None, "DrowsinessGuard"
+    info: dict = {}
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                if is_file:
+                    break
+                fails += 1
+                t = time.monotonic()
+                st = engine.update(Obs(t, False, "camera not delivering frames"))
+                policy.handle(st, t, cfg)
+                if fails % 60 == 0:                      # try to re-open every ~2 s
+                    cap.release()
+                    cap = open_cap()
+                time.sleep(0.03)
+                if mode != "none":
+                    cv2.imshow(win, hud.draw(np.zeros((360, 640, 3), np.uint8), st, {}, t, 0, muted))
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
+                continue
+            fails = 0
+            if args.mirror:
+                frame = cv2.flip(frame, 1)
+            t = (cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0) if is_file else time.monotonic()
+            if last_t is not None and t > last_t:
+                fps = 0.9 * fps + 0.1 / (t - last_t)
+            last_t = t
+
+            obs, info = front.process(frame, t, None if is_file else fps)
+            st = engine.update(obs)
+            policy.handle(st, t, cfg)
+
+            if st.event:
+                log.write(st.event)
+            if st.phase != last_phase:
+                if st.phase == "MONITORING" and last_phase == "CALIBRATING":
+                    b = engine.base
+                    log.write(f"calibrated (open EAR L={b['el']:.3f} R={b['er']:.3f})")
+                elif st.phase == "DEGRADED":
+                    log.write(f"monitoring paused: {st.message}")
+                last_phase = st.phase
+
+            if mode != "none":
+                cv2.imshow(win, hud.draw(frame, st, info, t, fps, muted))
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("c"):
+                    engine.reset()
+                    audio.stop_loop()
+                    log.write("recalibration requested")
+                elif key == ord("d"):
+                    mode = {"full": "minimal", "minimal": "full"}.get(mode, "full")
+                    hud.mode = mode
+                elif key == ord("m"):
+                    muted = not muted
+                    audio.enabled = not muted
+                    if muted:
+                        audio.stop_loop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        audio.stop_loop()
+        cap.release()
+        cv2.destroyAllWindows()
+        log.write("stopped")
+    return 0
+
+
+# ============================================================================
+# Self-test: synthetic drives proving the false-alarm behaviour
+# ============================================================================
+class Sim:
+    """Builds a synthetic 30 fps observation stream (openness, mouth, head pose, tracking)."""
+
+    def __init__(self, seconds: float, seed: int = 1, fps: int = 30):
+        self.fps, self.rng = fps, np.random.default_rng(seed)
+        self.n = int(seconds * fps)
+        self.norm = np.ones(self.n)
+        self.mar = np.full(self.n, 0.05)
+        self.pitch = np.full(self.n, -5.0)
+        self.valid = np.ones(self.n, bool)
+        self.reason = np.array(["tracking lost"] * self.n, dtype=object)
+
+    def _s(self, t, d):
+        return slice(int(t * self.fps), min(self.n, int((t + d) * self.fps)))
+
+    def blink(self, t, W, depth=0.8):
+        s = self._s(t, W)
+        m = len(self.norm[s])
+        if m > 1:
+            self.norm[s] = np.minimum(self.norm[s], 1 - depth * np.sin(np.pi * np.arange(m) / m))
+
+    def hold(self, t, d, v=0.2, ramp=0.08):            # eyes shut for d seconds
+        self.blink(t, ramp * 2, 1 - v)
+        s = self._s(t + ramp, d - ramp)
+        self.norm[s] = np.minimum(self.norm[s], v)
+        self.blink(t + d - ramp, ramp * 2, 1 - v)
+
+    def level(self, t, d, v):                          # partial closure / squint
+        s = self._s(t, d)
+        self.norm[s] = np.minimum(self.norm[s], v)
+
+    def drop(self, t, d, why="tracking lost"):
+        s = self._s(t, d)
+        self.valid[s] = False
+        self.reason[s] = why
+
+    def glitch(self, t):
+        self.norm[int(t * self.fps)] = 0.0
+
+    def yawn(self, t, d, peak=0.9):
+        self.mar[self._s(t, d)] = peak
+
+    def talk(self, t0, t1, hz=3.0, amp=0.45):
+        s = self._s(t0, t1 - t0)
+        tt = np.arange(len(self.mar[s])) / self.fps
+        self.mar[s] = 0.05 + amp * (0.5 + 0.5 * np.sin(2 * np.pi * hz * tt))
+
+    def head(self, t, d, deg):
+        self.pitch[self._s(t, d)] += deg
+
+    def normal_blinks(self, t0, t1):
+        t = t0
+        while t < t1:
+            self.blink(t, self.rng.uniform(0.22, 0.45))
+            t += self.rng.uniform(2.0, 6.0)
+
+    def stream(self):
+        for k in range(self.n):
+            pd = self.pitch[k] + 5.0
+            f = math.cos(math.radians(pd))                           # foreshortening the engine undoes
+            nz = 1 + 0.02 * self.rng.standard_normal(2)
+            el = 0.30 * self.norm[k] * f * nz[0]
+            er = 0.29 * self.norm[k] * f * nz[1]
+            yield Obs(k / self.fps, bool(self.valid[k]), str(self.reason[k]), el, er,
+                      float(self.mar[k]), float(self.pitch[k]), 0.0)
+
+
+def _run(sim: Sim) -> dict:
+    eng = DrowsinessEngine(Config())
+    r = dict(max_level=OK, degraded=False, max_degraded_s=0.0, first=dict(), final_level=OK,
+             monitoring=False, events=[])
+    for o in sim.stream():
+        st = eng.update(o)
+        if st.phase == "CALIBRATING":
+            continue
+        r["monitoring"] = True
+        r["max_level"] = max(r["max_level"], st.level)
+        r["final_level"] = st.level
+        r["degraded"] |= st.phase == "DEGRADED"
+        r["max_degraded_s"] = max(r["max_degraded_s"], st.degraded_s)
+        if st.level > OK:
+            r["first"].setdefault(st.level, o.t)
+        if st.event:
+            r["events"].append(f"{o.t:5.0f}s {st.event}")
+    return r
+
+
+def selftest() -> int:
+    CAL = 16.0          # seconds of calm calibration at the start of every scenario
+    cases = []
+
+    def case(name, expect):
+        def deco(fn):
+            cases.append((name, expect, fn))
+            return fn
+        return deco
+
+    @case("normal night driving, 5 min of natural blinking", "no alert at all")
+    def _(s):
+        s.normal_blinks(1, s.n / s.fps - 1)
+        return lambda r: r["max_level"] == OK
+
+    @case("oncoming-headlight squints (72% and 55% openness)", "no alert")
+    def _(s):
+        s.normal_blinks(1, 150)
+        for t in (40, 70, 100):
+            s.level(t, 3.0, 0.72)
+        s.level(130, 4.0, 0.55)
+        return lambda r: r["max_level"] == OK
+
+    @case("glance down at speedometer / phone (18 deg and 30 deg)", "no alert")
+    def _(s):
+        s.normal_blinks(1, 150)
+        s.head(40, 1.5, 18), s.level(40, 1.5, 0.8)
+        s.head(80, 4.0, 30), s.level(80, 4.0, 0.60)
+        return lambda r: r["max_level"] == OK
+
+    @case("5 shoulder checks (face lost 1.5 s each)", "no alert, no 'paused'")
+    def _(s):
+        s.normal_blinks(1, 150)
+        for t in (40, 60, 80, 100, 120):
+            s.drop(t, 1.5)
+        return lambda r: r["max_level"] == OK and not r["degraded"]
+
+    @case("single-frame landmark glitches (EAR -> 0)", "no alert")
+    def _(s):
+        s.normal_blinks(1, 150)
+        for t in np.arange(30, 140, 3.1):
+            s.glitch(t)
+        return lambda r: r["max_level"] == OK
+
+    @case("talking / singing for 60 s", "no yawn, no alert")
+    def _(s):
+        s.normal_blinks(1, 150)
+        s.talk(30, 90)
+        return lambda r: r["max_level"] == OK
+
+    @case("one yawn (3 s)", "no alert")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.yawn(40, 3.0)
+        return lambda r: r["max_level"] == OK
+
+    @case("sneeze: eyes shut 0.7 s", "no alert")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.hold(40, 0.7)
+        return lambda r: r["max_level"] == OK
+
+    @case("deliberate 1.3 s eye-close, 3x spaced 30 s", "no alarm (below 1.5 s)")
+    def _(s):
+        s.normal_blinks(1, 150)
+        for t in (40, 70, 100):
+            s.hold(t, 1.3)
+        return lambda r: r["max_level"] < WARNING
+
+    @case("two real yawns with eyes squeezed 2.5 s", "FATIGUE advisory only")
+    def _(s):
+        s.normal_blinks(1, 200)
+        for t in (50, 110):
+            s.yawn(t, 3.0), s.hold(t + 0.2, 2.5, 0.35)
+        return lambda r: r["max_level"] == ADVISORY
+
+    @case("sunglasses / eyes hidden for 60 s", "'paused', never 'drowsy'")
+    def _(s):
+        s.normal_blinks(1, 40)
+        s.drop(40, 60, "eyes hidden (sunglasses / glare)")
+        return lambda r: r["max_level"] == OK and r["degraded"]
+
+    @case("driver leaves view for 20 s", "'paused' + system tone due, no drowsy")
+    def _(s):
+        s.normal_blinks(1, 40)
+        s.drop(40, 20, "no face found")
+        return lambda r: r["max_level"] == OK and r["max_degraded_s"] >= 8.0
+
+    @case("MICROSLEEP: eyes shut 2.0 s", "ALARM")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.hold(40, 2.0)
+        return lambda r: r["max_level"] == ALARM and 41.3 < r["first"][ALARM] < 42.0
+
+    @case("microsleep with 0.2 s tracking dropout inside", "ALARM (bridged)")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.hold(40, 2.5), s.drop(40.8, 0.2)
+        return lambda r: r["max_level"] == ALARM
+
+    @case("closure broken by 1.0 s tracking loss", "no alarm (unverified)")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.hold(40, 2.2), s.drop(40.8, 1.0)
+        return lambda r: r["max_level"] < ALARM
+
+    @case("head nod: 1.2 s closure + head drops 25 deg", "ALARM")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.head(40, 1.6, 25), s.hold(40.1, 1.2)
+        return lambda r: r["max_level"] == ALARM
+
+    @case("yawn with eyes squeezed 2.5 s", "no alarm")
+    def _(s):
+        s.normal_blinks(1, 100)
+        s.yawn(40, 3.0), s.hold(40.2, 2.5, 0.35)
+        return lambda r: r["max_level"] < ALARM
+
+    @case("alarm clears after eyes reopen", "back to ALERT within 6 s")
+    def _(s):
+        s.normal_blinks(1, 40)
+        s.hold(40, 2.5)
+        s.normal_blinks(46, 70)
+        return lambda r: r["max_level"] == ALARM and r["final_level"] == OK
+
+    @case("6 min progressive drowsiness (blinks slow 0.35 -> 1.6 s)", "WARNING before any alarm")
+    def _(s):
+        t, i = 2.0, 0
+        while t < 360:
+            s.blink(t, 0.35 + 1.25 * t / 360.0)
+            t += 3.5
+        return lambda r: r["max_level"] >= WARNING and (ALARM not in r["first"]
+                                                         or r["first"][WARNING] < r["first"][ALARM])
+
+    print("DrowsinessGuard self-test (synthetic 30 fps drives, calibrated per scenario)\n")
+    width = max(len(n) for n, _, _ in cases)
+    failed = 0
+    for i, (name, expect, fn) in enumerate(cases):
+        # each scenario: 16 s calm calibration, then the scenario events (times are absolute)
+        probe = Sim(1)
+        total = {"normal night driving, 5 min of natural blinking": 300,
+                 "6 min progressive drowsiness (blinks slow 0.35 -> 1.6 s)": 380}.get(name, 160)
+        s = Sim(total, seed=10 + i)
+        s.normal_blinks(1, CAL)
+        check = fn(s)
+        r = _run(s)
+        good = r["monitoring"] and check(r)
+        failed += not good
+        got = LEVEL_NAMES[r["max_level"]] if not r["degraded"] or r["max_level"] else "PAUSED(" + "ok" + ")"
+        print(f"  {'PASS' if good else 'FAIL'}  {name:<{width}}  expect: {expect:<32} got max: "
+              f"{LEVEL_NAMES[r['max_level']]}{' +paused' if r['degraded'] else ''}")
+        if not good:
+            for e in r["events"]:
+                print("        ", e)
+    print(f"\n{len(cases) - failed}/{len(cases)} scenarios passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
